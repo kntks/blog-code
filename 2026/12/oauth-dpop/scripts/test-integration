@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Run real localhost tests; retain an existing Compose instance and its fixture."""
+import os
+import re
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def run(argv, cwd=ROOT, env=None, output=None):
+    process = subprocess.Popen(argv, cwd=cwd, env=env, stdout=output, stderr=output,
+                               start_new_session=True)
+    try:
+        code = process.wait()
+        if code:
+            raise subprocess.CalledProcessError(code, argv)
+    finally:
+        stop(process)
+
+
+def free_ports(ports=(8081, 8082, 5173)):
+    for port in ports:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", port))
+        with socket.socket(socket.AF_INET6) as listener:
+            listener.bind(("::1", port))
+
+
+def ready(url, process=None, expected=(200,)):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if process is not None and process.poll() is not None:
+            raise RuntimeError("owned server exited before readiness: " + url)
+        try:
+            request = urllib.request.Request(url, headers={"Origin": "http://localhost:5173"})
+            with urllib.request.urlopen(request, timeout=2) as response:
+                if response.status in expected:
+                    return
+        except urllib.error.HTTPError as error:
+            if error.code in expected:
+                return
+        except (OSError, urllib.error.URLError):
+            pass
+        time.sleep(0.25)
+    raise RuntimeError("server readiness timeout: " + url)
+
+
+def stop(process):
+    # A wrapper can exit before its descendants; terminate the owned group anyway.
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait(timeout=10)
+
+
+def interrupt(signum, _frame):
+    raise InterruptedError(f"integration interrupted by signal {signum}")
+
+
+def main():
+    os.chdir(ROOT)
+    if any(arg != "--preprovisioned" for arg in sys.argv[1:]):
+        raise RuntimeError("supported option: --preprovisioned (Terraform already applied manually)")
+    preprovisioned = "--preprovisioned" in sys.argv[1:]
+    # mise loads the ignored .env, without evaluating it as shell code.
+    if os.environ.get("DPOP_INTEGRATION_ENV_READY") != "1":
+        os.execvp("mise", ["mise", "exec", "node@26.1.0", "--", "env",
+                           "DPOP_INTEGRATION_ENV_READY=1", sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+    env = os.environ.copy()
+    required = ("keycloak_admin_password", "confidential_client_secret",
+                "confidential_par_client_secret", "demo_user_password")
+    for name in required:
+        value = env.get("TF_VAR_" + name, "")
+        if not value or value.startswith("replace-with-"):
+            raise RuntimeError("missing local TF_VAR_" + name)
+    # The test fixture is deliberately the plan's fixed localhost contract.
+    env.update(TF_VAR_keycloak_url="http://localhost:8080", TF_VAR_realm_name="myrealm",
+               TF_VAR_frontend_url="http://localhost:5173", TF_VAR_backend_url="http://localhost:8081",
+               KC_ISSUER_URL="http://localhost:8080/realms/myrealm", BASE_URL="http://localhost:8081",
+               RESOURCE_SERVER_URL="http://localhost:8082/users/me", RESOURCE_SERVER_ADDR=":8082",
+               RESOURCE_AUDIENCE="dpop-api", RESOURCE_DPOP_NONCE_ENABLED="true",
+               KC_CONFIDENTIAL_CLIENT_SECRET=env["TF_VAR_confidential_client_secret"],
+               KC_CONFIDENTIAL_PAR_CLIENT_SECRET=env["TF_VAR_confidential_par_client_secret"])
+    for kind, default in (("public", "myapp"), ("confidential", "myapp-confidential"),
+                          ("confidential_par", "myapp-confidential-par")):
+        env["KC_" + kind.upper() + "_CLIENT_ID"] = env.get("TF_VAR_" + kind + "_client_id", default)
+    free_ports()  # Never replace a manually running host process.
+    owned = []
+    compose_owned = False
+    compose = ["docker", "compose"]
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGINT, interrupt)
+    with tempfile.TemporaryDirectory(prefix="oauth-dpop-integration-") as directory:
+        temp = Path(directory)
+        env.setdefault("GOCACHE", str(temp / "go-cache"))
+        try:
+            running = subprocess.check_output(compose + ["ps", "--status", "running", "-q", "keycloak"], cwd=ROOT, env=env, text=True).strip()
+            if running:
+                if len(running.splitlines()) != 1:
+                    raise RuntimeError("integration requires one local Keycloak container")
+                image = subprocess.check_output(["docker", "inspect", "--format", "{{.Config.Image}}", running],
+                                                cwd=ROOT, env=env, text=True).strip()
+                if image != "quay.io/keycloak/keycloak:26.7.3":
+                    raise RuntimeError("existing Keycloak image does not match 26.7.3")
+            if preprovisioned and not running:
+                raise RuntimeError("--preprovisioned requires the existing Compose Keycloak instance")
+            if not running:
+                # Isolated Compose project and Terraform state: never delete a prior volume.
+                compose += ["-p", "dpop-integration-" + str(os.getpid())]
+                compose_owned = True
+                run(compose + ["up", "-d", "keycloak"], env=env)
+            ready("http://localhost:8080/realms/master/.well-known/openid-configuration")
+            if preprovisioned:
+                print("Using manually provisioned Keycloak; live contract checks still required.", flush=True)
+            else:
+                with (temp / "terraform.log").open("w") as output:
+                    init_args = ["terraform", "init", "-input=false"]
+                    if compose_owned:
+                        env["TF_DATA_DIR"] = str(temp / "terraform-data")
+                        init_args.append("-backend-config=path=" + str(temp / "terraform.tfstate"))
+                    run(init_args, ROOT / "terraform", env, output)
+                    # Existing-instance mode provisions the user's persistent local Terraform fixture.
+                    # Isolated-instance mode keeps backend metadata/state in the owned temp directory.
+                    run(["terraform", "apply", "-auto-approve", "-input=false", "-no-color"],
+                        ROOT / "terraform", env, output)
+            run(["go", "test", "./internal/integration", "-count=1"], ROOT / "backend",
+                dict(env, DPOP_LIVE="1"))
+            run(["go", "build", "-o", str(temp / "resource-server"), "./cmd/resource-server"], ROOT / "backend", env)
+            run(["go", "build", "-o", str(temp / "client-server"), "./cmd/client-server"], ROOT / "backend", env)
+            def start(argv, cwd, child_env, label):
+                output = (temp / (label + ".log")).open("w")
+                try:
+                    process = subprocess.Popen(argv, cwd=cwd, env=child_env, stdout=output,
+                                               stderr=output, start_new_session=True)
+                finally:
+                    output.close()
+                owned.append(process)
+                return process
+            resource = start([str(temp / "resource-server")], ROOT, env, "resource")
+            ready("http://localhost:8082/users/me", resource, expected=(401,))
+            vite_env = {key: value for key, value in env.items()
+                        if not key.startswith(("TF_VAR_", "KC_", "VITE_")) and not any(word in key.upper() for word in ("SECRET", "PASSWORD", "TOKEN"))}
+            vite_env.update(VITE_OIDC_ISSUER=env["KC_ISSUER_URL"], VITE_PUBLIC_CLIENT_ID=env["KC_PUBLIC_CLIENT_ID"],
+                            VITE_CONFIDENTIAL_BFF_URL="http://localhost:8081")
+            vite = start(["pnpm", "exec", "vite", "--host", "127.0.0.1", "--port", "5173", "--strictPort"],
+                         ROOT / "frontend", vite_env, "vite")
+            ready("http://localhost:5173", vite)
+            for profile in ("confidential", "confidential-par"):
+                bff = start([str(temp / "client-server")], ROOT, dict(env, OAUTH_PROFILE=profile), profile)
+                ready("http://localhost:8081/api/" + profile + "/session", bff)
+                print("Running real browser checks: " + profile, flush=True)
+                # Even failure logs/snapshots can contain login values or authorization URLs.
+                # Keep them in the private temporary directory, not published test artifacts.
+                with (temp / ("playwright-" + profile + ".log")).open("w") as output:
+                    try:
+                        run(["pnpm", "exec", "playwright", "test", "--project=chromium", "--workers=1",
+                             "--reporter=line", "--output=" + str(temp / "browser-output")],
+                            ROOT / "frontend", dict(env, DPOP_LIVE="1", DPOP_LIVE_PROFILE=profile), output)
+                    except subprocess.CalledProcessError:
+                        output.flush()
+                        text = (temp / ("playwright-" + profile + ".log")).read_text()
+                        # Report only source line numbers, never URLs, call logs or response bodies.
+                        lines = sorted(set(re.findall(r"live-integration\.spec\.ts:(\d+)", text)), key=int)
+                        raise RuntimeError("live browser check failed: " + profile + "; source lines " + ", ".join(lines)) from None
+                print("Real browser checks passed: " + profile, flush=True)
+                stop(bff)
+        finally:
+            # Ignore interruption during cleanup; do not leave child process groups behind.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            cleanup_errors = []
+            for process in reversed(owned):
+                try:
+                    stop(process)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    cleanup_errors.append(type(error).__name__)
+            if compose_owned:
+                try:
+                    run(compose + ["down", "--volumes", "--remove-orphans"], env=env)
+                except subprocess.CalledProcessError:
+                    cleanup_errors.append("ComposeCleanupFailed")
+            if cleanup_errors:
+                raise RuntimeError("owned-resource cleanup failed: " + ", ".join(cleanup_errors))
+    print("Real Keycloak integration passed; owned host processes/resources cleaned up.")
+
+
+if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        import unittest
+
+        class OwnershipTests(unittest.TestCase):
+            def test_readiness_sends_the_required_origin(self):
+                from http.server import BaseHTTPRequestHandler, HTTPServer
+                from threading import Thread
+
+                class Handler(BaseHTTPRequestHandler):
+                    def do_GET(self):
+                        self.send_response(200 if self.headers.get("Origin") == "http://localhost:5173" else 403)
+                        self.end_headers()
+
+                    def log_message(self, *_args):
+                        pass
+
+                server = HTTPServer(("127.0.0.1", 0), Handler)
+                worker = Thread(target=server.serve_forever, daemon=True)
+                worker.start()
+                try:
+                    ready("http://127.0.0.1:" + str(server.server_port))
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    worker.join(timeout=2)
+
+            def test_stop_is_idempotent(self):
+                child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                         start_new_session=True)
+                try:
+                    stop(child)
+                    stop(child)
+                    self.assertIsNotNone(child.poll())
+                finally:
+                    stop(child)
+
+            def test_port_guard_does_not_replace_listener(self):
+                with socket.socket() as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    port = listener.getsockname()[1]
+                    with self.assertRaises(OSError):
+                        free_ports((port,))
+                    self.assertEqual(listener.getsockname()[1], port)
+
+        unittest.main(argv=[sys.argv[0]])
+    try:
+        main()
+    except (RuntimeError, OSError, InterruptedError, subprocess.CalledProcessError) as error:
+        # Never copy Terraform/HTTP response bodies or credentials into the console.
+        print("Integration failed: " + (str(error) if isinstance(error, (RuntimeError, InterruptedError)) else type(error).__name__), file=sys.stderr)
+        sys.exit(1)

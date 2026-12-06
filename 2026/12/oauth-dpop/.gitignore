@@ -1,0 +1,19 @@
+.env
+.env.*
+!.env.example
+
+.terraform
+terraform.tfstate*
+*.tfvars
+!*.tfvars.example
+*.tfvars.json
+
+tmp/
+
+# Playwright
+node_modules/
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+/playwright/.auth/
