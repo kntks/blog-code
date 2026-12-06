@@ -1,0 +1,17 @@
+{
+  "name": "oauth-dpop-demo-video",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "record": "node --env-file-if-exists=../../.env record.mjs",
+    "studio": "remotion studio remotion/index.tsx --public-dir=capture --props=capture/timeline.json",
+    "render": "remotion render remotion/index.tsx ConfidentialDemo out/keycloak-confidential-demo.webm --public-dir=capture --props=capture/timeline.json --codec=vp9 --muted --crf=27 --concurrency=3 --log=warn"
+  },
+  "devDependencies": {
+    "@remotion/cli": "4.0.548",
+    "playwright": "1.65.2",
+    "react": "19.2.9",
+    "react-dom": "19.2.9",
+    "remotion": "4.0.548"
+  }
+}
