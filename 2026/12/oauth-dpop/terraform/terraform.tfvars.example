@@ -1,0 +1,15 @@
+# Copy to terraform.tfvars only if you do not use the root .env / mise workflow.
+# The preferred local configuration is ../.env with TF_VAR_* variables.
+keycloak_admin_username      = "admin"
+keycloak_admin_password      = "replace-with-local-admin-password"
+keycloak_url                 = "http://localhost:8080"
+realm_name                   = "myrealm"
+public_client_id             = "myapp"
+confidential_client_id       = "myapp-confidential"
+confidential_client_secret   = "replace-with-local-confidential-client-secret"
+confidential_par_client_id   = "myapp-confidential-par"
+confidential_par_client_secret = "replace-with-local-confidential-par-client-secret"
+frontend_url                 = "http://localhost:5173"
+backend_url                  = "http://localhost:8081"
+demo_user_username           = "myuser"
+demo_user_password           = "replace-with-local-demo-user-password"

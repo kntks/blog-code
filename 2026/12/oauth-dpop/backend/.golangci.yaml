@@ -1,0 +1,48 @@
+version: "2"
+
+linters:
+  enable:
+    # 関数が返した error をチェックせず無視している箇所を検出する
+    - errcheck
+
+    # go vet の解析を実行し、printf の誤用やコピーしてはいけない値のコピーなど疑わしいコードを検出する
+    - govet
+
+    # 値を代入したものの、その値が一度も使われず上書きされているような無駄な代入を検出する
+    - ineffassign
+
+    # バグ、非効率なコード、API の誤用などを幅広く静的解析する
+    - staticcheck
+
+    # 使用されていない変数、定数、関数、型などを検出する
+    - unused
+
+    # HTTP レスポンスの Body が Close されていない箇所を検出する
+    - bodyclose
+
+    # time.Duration 同士を乗算するなど、Duration の誤った計算を検出する
+    - durationcheck
+
+    # errors.Is / errors.As を使うべき比較や、%w を使わない error wrapping などを検出する
+    - errorlint
+
+    # err != nil を確認しているにもかかわらず nil error を返しているコードを検出する
+    - nilerr
+
+    # error をチェックしているにもかかわらず、別の nil 値を error として返すなどの不整合を検出する
+    - nilnesserr
+
+    # make([]T, n) で長さを確保した後に append するなど、意図しないゼロ値要素を作る可能性があるコードを検出する
+    - makezero
+
+    # パッケージ間の import を制限し、禁止された依存関係を検出する
+    # - depguard
+
+    # 不正または不十分な //nolint ディレクティブを検出する
+    - nolintlint
+
+    # enum 相当の値に対する switch で case の網羅漏れを検出する
+    - exhaustive
+
+    # `v := x.(T)` のように失敗時に panic する unchecked type assertion を検出する
+    - forcetypeassert

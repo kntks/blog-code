@@ -1,0 +1,73 @@
+[env]
+_.file = ".env"
+
+[tools]
+air = "1.67.4"
+go = "1.27.1"
+"go:golang.org/x/tools/gopls" = "0.23.0"
+golangci-lint = "2.13.2"
+jq = "1.8.2"
+pnpm = "12.4.0"
+terraform = "1.16.1"
+
+[tasks."kc:shell"]
+run = "docker compose exec -it keycloak /bin/bash"
+
+[tasks."kc:master:export"]
+run = """
+docker compose run --rm keycloak export --dir /opt/keycloak/data/export --realm master
+"""
+
+[tasks."tf:init"]
+run = """
+terraform -chdir=terraform init
+"""
+
+[tasks."tf:plan"]
+run = """
+terraform -chdir=terraform plan
+"""
+
+[tasks."tf:apply"]
+run = """
+terraform -chdir=terraform apply
+"""
+
+[tasks."tf:fmt:check"]
+run = "terraform -chdir=terraform fmt -check -recursive"
+
+[tasks."tf:test"]
+run = "terraform -chdir=terraform test"
+
+[tasks."security:no-secrets"]
+run = "./scripts/check-no-secrets"
+
+[tasks."kc:client:info"]
+usage = 'arg "<client_id>"'
+run = """
+ACCESS_TOKEN=$(curl -fsS -d "client_id=admin-cli" -d "username=$KC_BOOTSTRAP_ADMIN_USERNAME" -d "password=$KC_BOOTSTRAP_ADMIN_PASSWORD" -d "grant_type=password" http://localhost:8080/realms/master/protocol/openid-connect/token | jq -r .access_token)
+curl -s -H "Authorization: bearer $ACCESS_TOKEN" http://localhost:8080/admin/realms/myrealm/clients?clientId="{{ usage.client_id }}" | jq .[0]
+"""
+
+[tasks."back:lint"]
+run = "cd backend && golangci-lint run"
+
+[tasks."back:resource-server"]
+run = "go -C backend run ./cmd/resource-server"
+
+[tasks."back:client-server"]
+run = "env OAUTH_PROFILE=confidential go -C backend run ./cmd/client-server"
+
+[tasks."back:client-server:par"]
+run = "env OAUTH_PROFILE=confidential-par go -C backend run ./cmd/client-server"
+
+[tasks."front:dev"]
+run = "pnpm -C frontend dev"
+
+[tasks."test:integration"]
+description = "Provision the local fixture and test against real Keycloak; clean up owned processes"
+run = "./scripts/test-integration"
+
+[tasks."front:test:e2e"]
+description = "Run Playwright end-to-end tests"
+run = "pnpm -C frontend exec playwright test"
